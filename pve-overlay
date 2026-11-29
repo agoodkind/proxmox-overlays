@@ -15,7 +15,13 @@ use File::Copy qw(copy);
 use File::Path qw(make_path);
 use File::Temp qw(tempdir);
 use Getopt::Long qw(GetOptions);
+use JSON::PP qw(encode_json);
+use MIME::Base64 qw(encode_base64);
 use Sys::Hostname qw(hostname);
+
+package PVEOverlay::PatchConflict {
+    use overload '""' => sub { return $_[0]->{message}; }, fallback => 1;
+}
 
 # The repository has the patches in a directory beside the script. A host has
 # them as flat files in a directory that Debian creates, because the OpenTofu
@@ -189,7 +195,7 @@ sub parse_hunks {
 # Applies one file diff to the text of that file. Every context line and
 # every removed line must match exactly.
 sub apply_diff {
-    my ($original, $diff, $label) = @_;
+    my ($original, $diff, $label, $module) = @_;
 
     my @lines = $original eq '' ? ('') : split(/\n/, $original, -1);
     my @hunks = parse_hunks($diff);
@@ -201,7 +207,13 @@ sub apply_diff {
         my $expected_index = $hunk->{start} + $line_shift;
         $expected_index-- if $old_count;
         my $index = find_block(\@lines, $hunk->{old}, $expected_index);
-        die "$label: the hunk at line $hunk->{start} does not apply\n" if !defined($index);
+        if (!defined($index)) {
+            die bless {
+                message => "$label: the hunk at line $hunk->{start} does not apply\n",
+                module => $module,
+                },
+                'PVEOverlay::PatchConflict';
+        }
         splice(@lines, $index, $old_count, @{ $hunk->{new} });
         $line_shift += scalar(@{ $hunk->{new} }) - $old_count;
     }
@@ -232,8 +244,12 @@ sub build_patched_files {
         } else {
             my $original =
                 exists($patched{$target_path}) ? $patched{$target_path} : read_file($source_path);
-            $patched{$target_path} =
-                apply_diff($original, $entry->{diff}, "$entry->{patch_path}: $relative_path");
+            $patched{$target_path} = apply_diff(
+                $original,
+                $entry->{diff},
+                "$entry->{patch_path}: $relative_path",
+                $relative_path,
+            );
         }
     }
     return \%patched;
@@ -520,6 +536,7 @@ sub check_package_actions {
     my (@actions) = @_;
     my $staging_root = tempdir(CLEANUP => 1);
     my %module_paths;
+    my %module_packages;
     for my $patch (read_file_diffs()) {
         next if $patch->{kind} ne 'module';
         $module_paths{"$PACKAGED_MODULE_DIR/$patch->{relative_path}"} = 1;
@@ -560,6 +577,7 @@ sub check_package_actions {
                 if !defined($resolved_path) || index($resolved_path, "$archive_root/") != 0;
             make_path(dirname($staged_path));
             copy($archive_path, $staged_path) or die "Cannot stage $path: $!\n";
+            $module_packages{$path} = $entry;
         }
     }
 
@@ -571,6 +589,9 @@ sub check_package_actions {
     };
     my $error = $@;
     $source_root = $installed_root;
+    if (ref($error) eq 'PVEOverlay::PatchConflict') {
+        $error->{package} = $module_packages{"$PACKAGED_MODULE_DIR/$error->{module}"};
+    }
     die $error if !$patches_apply;
 }
 
@@ -578,17 +599,60 @@ sub notify_upgrade_conflict {
     my ($error, $actions) = @_;
     my $host = hostname();
     my @package_changes;
+    my @rows;
+    my %reported_changes;
     for my $entry (@$actions) {
         push @package_changes,
             "$entry->{name}: $entry->{old_version} -> $entry->{new_version} ($entry->{action})";
+        # APT includes both unpack and configure actions for an upgraded package.
+        my $change = join("\0", @$entry{qw(name old_version new_version)});
+        next if $reported_changes{$change}++;
+        push @rows, [$entry->{name}, $entry->{old_version}, $entry->{new_version}];
     }
     my $packages = join("\n", @package_changes);
+    my $subject = "$host: updates blocked by a Proxmox overlay check";
+    my $report = {
+        Category => 'System updates',
+        Status => 'Update blocked',
+        Tone => 'error',
+        Summary =>
+            'APT stopped before installing packages because the Proxmox overlay check failed.',
+        Action => 'Resolve the Proxmox overlay check error',
+        Instruction => 'Correct the reported error and retry the package update.',
+        Diagnostic => "$error",
+        Table => { Headers => ['Package', 'Installed', 'Proposed'], Rows => \@rows },
+    };
+    if (ref($error) eq 'PVEOverlay::PatchConflict') {
+        my $module = $error->{module};
+        $subject = "$host: updates blocked by an overlay conflict";
+        $report->{Summary} =
+            "APT stopped before installing packages because a Proxmox patch for $module does not apply.";
+        $report->{Action} = "Update the patch for $module";
+        $report->{Instruction} = 'Adapt the patch and retry the package update.';
+        if (my $package = $error->{package}) {
+            my $version = "$package->{name} $package->{new_version}";
+            $report->{Summary} =
+                "APT stopped before installing packages because a Proxmox patch for $module conflicts with $version.";
+            $report->{Instruction} = "Adapt the patch to $version and retry the package update.";
+        }
+    }
+    my $payload = encode_json({
+        Caller => 'pve-overlay',
+        Report => $report,
+        Attachments => [{
+            Filename => 'overlay-conflict.txt',
+            MIMEType => 'text/plain',
+            Data => encode_base64("$error\n$packages\n", ''),
+            Description =>
+                'The attachment contains the complete patch error and package transaction.',
+        }],
+    });
     my $message = render_template(
         'upgrade-conflict.eml',
-        { host => $host, error => $error, packages => $packages },
+        { subject => $subject, report => encode_base64($payload) },
     );
 
-    # Proxmox forwards mail for root through its configured notification matchers.
+    # The host's sendmail adapter resolves root and renders the structured report.
     local $SIG{ALRM} = sub { die "Timed out submitting the conflict email.\n" };
     local $SIG{PIPE} = 'IGNORE';
     alarm(30);
@@ -628,7 +692,7 @@ sub command_apply {
         die "The overlay executable path must not contain spaces or quotes.\n"
             if $script !~ m{\A/[A-Za-z0-9_./-]+\z};
         $apt_hook = render_template('apt-hook.conf', { script => $script });
-        render_template('upgrade-conflict.eml', { host => '', error => '', packages => '' });
+        render_template('upgrade-conflict.eml', { subject => '', report => '' });
     }
 
     my $apparmor_enabled = apparmor_is_enabled();
