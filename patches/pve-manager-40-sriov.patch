@@ -175,10 +175,10 @@ index 73cf7879..9f409cf4 100644
  all: pvecfg.pm $(SUBDIRS)
 diff --git a/PVE/SRIOV.pm b/PVE/SRIOV.pm
 new file mode 100644
-index 00000000..9fdf6a32
+index 00000000..36faefe8
 --- /dev/null
 +++ b/PVE/SRIOV.pm
-@@ -0,0 +1,647 @@
+@@ -0,0 +1,697 @@
 +package PVE::SRIOV;
 +
 +use strict;
@@ -210,6 +210,9 @@ index 00000000..9fdf6a32
 +my $driver_pattern = '[a-zA-Z0-9_][a-zA-Z0-9_-]{0,63}';
 +my $pci_pattern = '[[:xdigit:]]{4}:[[:xdigit:]]{2}:[[:xdigit:]]{2}\.[0-7]';
 +my $json = JSON->new->canonical;
++my $zero_mac = '00:00:00:00:00:00';
++# The kernel reports an unset driver_override as this literal.
++my $no_override = '(null)';
 +
 +sub ifname_schema {
 +    return {
@@ -534,7 +537,7 @@ index 00000000..9fdf6a32
 +        die "Invalid unicast MAC address '$item->{mac}'.\n"
 +            if !defined($mac)
 +            || hex(substr($mac, 0, 2)) & 1
-+            || $mac eq '00:00:00:00:00:00';
++            || $mac eq $zero_mac;
 +        die "Duplicate VF MAC address $mac.\n" if $macs{$mac}++;
 +        my ($driver) = $item->{driver} =~ /\A($driver_pattern)\z/;
 +        die "Invalid VF driver.\n" if !defined($driver);
@@ -602,17 +605,51 @@ index 00000000..9fdf6a32
 +    }
 +    my $bound = $current->{driver};
 +    if (($bound // '') ne $driver || $refresh_mac || ($mac_change && $driver ne 'vfio-pci')) {
-+        write_attribute("$path/driver_override", "$driver\n");
-+        write_attribute("$path/driver/unbind", $current->{pci}) if defined($bound);
-+        write_attribute("$pci_root/drivers_probe", $current->{pci});
++        rebind_vf($path, $current->{pci}, $driver);
 +        wait_until(
 +            "$current->{pci} to bind to $driver",
 +            sub {
 +                return (driver_name($path) // '') eq $driver;
 +            },
 +        );
++        # Only vfio-pci needs the override to keep a probe from claiming the
++        # VF. A native driver override would block a later vfio-pci bind.
++        write_attribute("$path/driver_override", "\n") if $driver ne 'vfio-pci';
 +    }
 +    settle_vf_interface($path, $current->{pci}, $vf->{ifname}) if $driver ne 'vfio-pci';
++}
++
++# Write the driver override and unbind the current driver. Run the optional
++# step before the probe, while the VF has no driver, then probe the VF again.
++sub rebind_vf {
++    my ($path, $pci, $override, $unbound_step) = @_;
++    write_attribute("$path/driver_override", "$override\n");
++    write_attribute("$path/driver/unbind", $pci) if defined(driver_name($path));
++    $unbound_step->() if defined($unbound_step);
++    write_attribute("$pci_root/drivers_probe", $pci);
++}
++
++# A VF outside the request needs a release when it keeps a driver override
++# or its last declared MAC. A native-driver VF without a host interface sits
++# in an unknown network namespace and stays untouched.
++sub needs_release {
++    my ($vf, $old) = @_;
++    my $driver = $vf->{driver} // '';
++    return 0 if $driver ne '' && $driver ne 'vfio-pci' && !defined($vf->{ifname});
++    return 1 if sys_value("$pci_root/devices/$vf->{pci}/driver_override") ne $no_override;
++    return defined($old) && $vf->{mac} eq $old->{mac};
++}
++
++# Clear the driver override, zero the administrator MAC before the probe while
++# the VF has no driver, and let the kernel bind its default driver.
++sub release_vf {
++    my ($name, $current) = @_;
++    my $path = "$pci_root/devices/$current->{pci}";
++    my $clear_mac =
++        ['/sbin/ip', 'link', 'set', 'dev', $name, 'vf', $current->{index}, 'mac', $zero_mac];
++    rebind_vf($path, $current->{pci}, '', sub { run_command($clear_mac) });
++    my $driver = driver_name($path);
++    settle_vf_interface($path, $current->{pci}, undef) if ($driver // 'vfio-pci') ne 'vfio-pci';
 +}
 +
 +sub settle_vf_interface {
@@ -685,6 +722,13 @@ index 00000000..9fdf6a32
 +        run_command(['/usr/bin/udevadm', 'settle', '--timeout=10']);
 +    }
 +    my ($state) = $resize ? observe($name, undef, $guests) : ($before);
++    # Release first so a requested VF can take a freed interface name or MAC.
++    my @released = grep {
++        !exists($requested{ $_->{index} })
++            && !defined($owners->{ $_->{pci} })
++            && needs_release($_, $old{ $_->{index} })
++    } $state->{vfs}->@*;
++    release_vf($name, $_) for @released;
 +    for my $vf ($request->{vfs}->@*) {
 +        my $current = $state->{vfs}->[$vf->{index}];
 +        next if defined($owners->{ $current->{pci} });
@@ -699,6 +743,12 @@ index 00000000..9fdf6a32
 +    my ($after, undef, $after_netns) = observe($name, $request, $guests);
 +    die "Adapter $name reports $after->{numvfs} VFs after requesting $request->{numvfs}.\n"
 +        if $after->{numvfs} != $request->{numvfs};
++    for my $vf (@released) {
++        my $old = $old{ $vf->{index} } // next;
++        # The default driver can assign a random MAC after the release.
++        die "Released VF $vf->{index} on $name keeps its declared MAC $old->{mac}.\n"
++            if $after->{vfs}->[$vf->{index}]->{mac} eq $old->{mac};
++    }
 +    for my $vf ($request->{vfs}->@*) {
 +        my $current = $after->{vfs}->[$vf->{index}];
 +        my $host_name = $current->{ifname};
@@ -925,10 +975,10 @@ index d9721dad..de723d70 100644
  	./balloontest.pl
 diff --git a/test/SRIOV_hardware_test.pl b/test/SRIOV_hardware_test.pl
 new file mode 100644
-index 00000000..74db6cba
+index 00000000..d19219b7
 --- /dev/null
 +++ b/test/SRIOV_hardware_test.pl
-@@ -0,0 +1,315 @@
+@@ -0,0 +1,334 @@
 +#!/usr/bin/perl
 +
 +use strict;
@@ -970,6 +1020,11 @@ index 00000000..74db6cba
 +        );
 +        is($actual->{ifname}, $vf->{ifname}, 'The network driver uses the stable name')
 +            if defined($vf->{ifname});
++        is(
++            PVE::SRIOV::sys_value("/sys/bus/pci/devices/$actual->{pci}/driver_override"),
++            '(null)',
++            "VF $vf->{index} keeps no override for its native driver",
++        ) if $vf->{driver} ne 'vfio-pci';
 +    }
 +}
 +
@@ -1006,7 +1061,21 @@ index 00000000..74db6cba
 +        );
 +    }
 +    is_deeply(request('PUT', $desired), $after, 'Repeated PUT preserves runtime and desired state');
-+    my $pci = $after->{vfs}->[$desired->{vfs}->[0]->{index}]->{pci};
++    my $released = $desired->{vfs}->[0]->{index};
++    my $pci = $after->{vfs}->[$released]->{pci};
++    my $without =
++        { %$desired, vfs => [grep { $_->{index} != $released } $desired->{vfs}->@*] };
++    isnt(
++        request('PUT', $without)->{vfs}->[$released]->{mac},
++        $after->{vfs}->[$released]->{mac},
++        "PUT clears the declared MAC of released VF $released",
++    );
++    is(
++        PVE::SRIOV::sys_value("/sys/bus/pci/devices/$pci/driver_override"),
++        '(null)',
++        "PUT clears the driver override of released VF $released",
++    );
++    is_deeply(request('PUT', $desired), $after, 'PUT declares the released VF again');
 +    PVE::QemuServer::PCI::reserve_pci_usage($pci, $reserve_id, 30);
 +    eval { request('DELETE') };
 +    my $reserve_error = "$@";
