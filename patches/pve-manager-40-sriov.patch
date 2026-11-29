@@ -175,10 +175,10 @@ index 73cf7879..9f409cf4 100644
  all: pvecfg.pm $(SUBDIRS)
 diff --git a/PVE/SRIOV.pm b/PVE/SRIOV.pm
 new file mode 100644
-index 00000000..36faefe8
+index 00000000..2aad9bae
 --- /dev/null
 +++ b/PVE/SRIOV.pm
-@@ -0,0 +1,697 @@
+@@ -0,0 +1,690 @@
 +package PVE::SRIOV;
 +
 +use strict;
@@ -211,7 +211,6 @@ index 00000000..36faefe8
 +my $pci_pattern = '[[:xdigit:]]{4}:[[:xdigit:]]{2}:[[:xdigit:]]{2}\.[0-7]';
 +my $json = JSON->new->canonical;
 +my $zero_mac = '00:00:00:00:00:00';
-+# The kernel reports an unset driver_override as this literal.
 +my $no_override = '(null)';
 +
 +sub ifname_schema {
@@ -612,15 +611,12 @@ index 00000000..36faefe8
 +                return (driver_name($path) // '') eq $driver;
 +            },
 +        );
-+        # Only vfio-pci needs the override to keep a probe from claiming the
-+        # VF. A native driver override would block a later vfio-pci bind.
++        # A native driver override blocks later vfio-pci binding.
 +        write_attribute("$path/driver_override", "\n") if $driver ne 'vfio-pci';
 +    }
 +    settle_vf_interface($path, $current->{pci}, $vf->{ifname}) if $driver ne 'vfio-pci';
 +}
 +
-+# Write the driver override and unbind the current driver. Run the optional
-+# step before the probe, while the VF has no driver, then probe the VF again.
 +sub rebind_vf {
 +    my ($path, $pci, $override, $unbound_step) = @_;
 +    write_attribute("$path/driver_override", "$override\n");
@@ -629,24 +625,21 @@ index 00000000..36faefe8
 +    write_attribute("$pci_root/drivers_probe", $pci);
 +}
 +
-+# A VF outside the request needs a release when it keeps a driver override
-+# or its last declared MAC. A native-driver VF without a host interface sits
-+# in an unknown network namespace and stays untouched.
 +sub needs_release {
 +    my ($vf, $old) = @_;
 +    my $driver = $vf->{driver} // '';
++    # An unidentified network namespace may use this VF.
 +    return 0 if $driver ne '' && $driver ne 'vfio-pci' && !defined($vf->{ifname});
 +    return 1 if sys_value("$pci_root/devices/$vf->{pci}/driver_override") ne $no_override;
 +    return defined($old) && $vf->{mac} eq $old->{mac};
 +}
 +
-+# Clear the driver override, zero the administrator MAC before the probe while
-+# the VF has no driver, and let the kernel bind its default driver.
 +sub release_vf {
 +    my ($name, $current) = @_;
 +    my $path = "$pci_root/devices/$current->{pci}";
-+    my $clear_mac =
-+        ['/sbin/ip', 'link', 'set', 'dev', $name, 'vf', $current->{index}, 'mac', $zero_mac];
++    my $clear_mac = [
++        '/sbin/ip', 'link', 'set', 'dev', $name, 'vf', $current->{index}, 'mac', $zero_mac,
++    ];
 +    rebind_vf($path, $current->{pci}, '', sub { run_command($clear_mac) });
 +    my $driver = driver_name($path);
 +    settle_vf_interface($path, $current->{pci}, undef) if ($driver // 'vfio-pci') ne 'vfio-pci';
@@ -975,10 +968,10 @@ index d9721dad..de723d70 100644
  	./balloontest.pl
 diff --git a/test/SRIOV_hardware_test.pl b/test/SRIOV_hardware_test.pl
 new file mode 100644
-index 00000000..d19219b7
+index 00000000..ad244065
 --- /dev/null
 +++ b/test/SRIOV_hardware_test.pl
-@@ -0,0 +1,334 @@
+@@ -0,0 +1,335 @@
 +#!/usr/bin/perl
 +
 +use strict;
@@ -1023,7 +1016,7 @@ index 00000000..d19219b7
 +        is(
 +            PVE::SRIOV::sys_value("/sys/bus/pci/devices/$actual->{pci}/driver_override"),
 +            '(null)',
-+            "VF $vf->{index} keeps no override for its native driver",
++            "VF $vf->{index} does not retain a native driver override",
 +        ) if $vf->{driver} ne 'vfio-pci';
 +    }
 +}
@@ -1063,8 +1056,9 @@ index 00000000..d19219b7
 +    is_deeply(request('PUT', $desired), $after, 'Repeated PUT preserves runtime and desired state');
 +    my $released = $desired->{vfs}->[0]->{index};
 +    my $pci = $after->{vfs}->[$released]->{pci};
-+    my $without =
-+        { %$desired, vfs => [grep { $_->{index} != $released } $desired->{vfs}->@*] };
++    my $without = {
++        %$desired, vfs => [grep { $_->{index} != $released } $desired->{vfs}->@*],
++    };
 +    isnt(
 +        request('PUT', $without)->{vfs}->[$released]->{mac},
 +        $after->{vfs}->[$released]->{mac},
