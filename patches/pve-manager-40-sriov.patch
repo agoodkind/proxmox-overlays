@@ -948,7 +948,7 @@ index 00000000..5d1dc67e
 +$ENV{PATH} = '/usr/sbin:/usr/bin:/sbin:/bin';
 +PVE::SRIOV::restore();
 diff --git a/test/Makefile b/test/Makefile
-index d9721dad..de723d70 100644
+index 9182983f..e3602158 100644
 --- a/test/Makefile
 +++ b/test/Makefile
 @@ -7,6 +7,14 @@ export PERLLIB=..
