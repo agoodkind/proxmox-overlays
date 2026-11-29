@@ -5,6 +5,8 @@ use File::Copy qw(copy);
 use File::Path qw(make_path);
 use File::Temp qw(tempdir);
 use FindBin;
+use JSON::PP qw(decode_json);
+use MIME::Base64 qw(decode_base64);
 use Test::More;
 
 plan skip_all => 'Run only in a disposable container with PVE_OVERLAY_APT_TEST=1'
@@ -32,6 +34,13 @@ sub read_text {
     open(my $input, '<', $path) or die "$path: $!";
     local $/;
     return <$input>;
+}
+
+sub read_report {
+    my $email = read_text('/tmp/overlay-mail');
+    like($email, qr/Content-Type: application\/vnd.send-email\+json/, 'submit a structured email');
+    my (undef, $body) = split(/\n\n/, $email, 2);
+    return decode_json(decode_base64($body));
 }
 
 sub run {
@@ -89,10 +98,32 @@ is(
     'APT leaves the package file intact',
 );
 is(read_text('/etc/perl/PVE/GuardFixture.pm'), $installed, 'APT leaves the overlay intact');
-like(
-    read_text('/tmp/overlay-mail'),
-    qr/overlay-guard-fixture: 1 -> 2/,
+my $report = read_report();
+is(
+    scalar(@{ $report->{Report}->{Table}->{Rows} }),
+    1,
+    'unpack and configure actions produce one package row',
+);
+is_deeply(
+    $report->{Report}->{Table}->{Rows}->[0],
+    ['overlay-guard-fixture', '1', '2'],
     'mail contains the package versions',
+);
+is($report->{Report}->{Tone}, 'error', 'blocked updates use the red status');
+is(
+    $report->{Report}->{Action},
+    'Update the patch for PVE/GuardFixture.pm',
+    'the failed patch supplies the affected module',
+);
+like(
+    $report->{Report}->{Instruction},
+    qr/overlay-guard-fixture 2/,
+    'the staged archive supplies the affected package version',
+);
+like(
+    decode_base64($report->{Attachments}->[0]->{Data}),
+    qr/overlay-guard-fixture: 1 -> 2/,
+    'the attachment contains the complete package transaction',
 );
 
 write_text('/tmp/overlay-mail-fail', '');
@@ -129,9 +160,10 @@ is($status, 0, 'install the overlay with templates from the shared directory') o
 write_text('/tmp/overlay-mail', '');
 ($status, $output) = run('apt-get', 'install', '-y', '--allow-downgrades', $conflicting);
 isnt($status, 0, 'the installed hook rejects a conflicting downgrade');
-like(
-    read_text('/tmp/overlay-mail'),
-    qr/overlay-guard-fixture: 3 -> 2/,
+$report = read_report();
+is_deeply(
+    $report->{Report}->{Table}->{Rows}->[0],
+    ['overlay-guard-fixture', '3', '2'],
     'the installed hook renders its external email template',
 );
 

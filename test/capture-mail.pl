@@ -2,7 +2,7 @@
 use strict;
 use warnings;
 
-open(my $output, '>>', '/tmp/overlay-mail') or die $!;
+open(my $output, '>', '/tmp/overlay-mail') or die $!;
 while (my $line = <STDIN>) {
     print {$output} $line or die $!;
 }
