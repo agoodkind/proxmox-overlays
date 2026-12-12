@@ -66,6 +66,10 @@ The `drift` workflow runs daily, on each pull request, and on each push to `main
 
 The workflow installs the packages in a container image in GHCR and builds the image from `image/Dockerfile`. The image tag is `<component>-<hash of the Proxmox package index>-<hash of image/Dockerfile>`. The workflow builds a new image when Proxmox publishes a package or when `image/Dockerfile` changes. Otherwise, the workflow pulls the existing image from GHCR.
 
+## Releases
+
+The `Release` workflow runs on each push to `main` and on manual dispatch. It publishes a `v0.0.<run-number>` semantic version GitHub Release with generated notes for the target commit.
+
 ## Format the Perl scripts
 
 Install Perl::Tidy with `brew install perltidy` on macOS or `cpan Perl::Tidy`
