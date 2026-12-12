@@ -1,21 +1,10 @@
-# This workflow publishes SemVer GitHub Releases that downstream consumers track for proxmox-overlays updates.
+# This workflow publishes versioned GitHub Releases that downstream consumers track for proxmox-overlays updates.
 name: Release
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
   workflow_dispatch:
-    inputs:
-      bump:
-        description: SemVer component to increment
-        required: false
-        default: patch
-        type: choice
-        options:
-          - patch
-          - minor
-          - major
 
 concurrency:
   group: release-${{ github.ref }}
@@ -28,17 +17,9 @@ jobs:
   release:
     name: Publish release
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-          fetch-tags: true
-          persist-credentials: false
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          TARGET_SHA: ${{ github.sha }}
-          TARGET_REF: ${{ github.ref }}
-          BUMP_LEVEL: ${{ inputs.bump || 'patch' }}
-        run: .github/scripts/publish-release.sh
+        run: gh release create "v0.0.${GITHUB_RUN_NUMBER}" --repo "${GITHUB_REPOSITORY}" --target "${GITHUB_SHA}" --latest --generate-notes

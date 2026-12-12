@@ -68,7 +68,7 @@ The workflow installs the packages in a container image in GHCR and builds the i
 
 ## Releases
 
-The `Release` workflow runs on each push to `main` and publishes a semantic version GitHub Release with generated notes for the merged commit. Manual dispatch on `main` can increment the patch, minor, or major component.
+The `Release` workflow runs on each push to `main` and on manual dispatch. It publishes a `v0.0.<run-number>` semantic version GitHub Release with generated notes for the target commit.
 
 ## Format the Perl scripts
 
