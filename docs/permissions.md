@@ -37,6 +37,8 @@ Every privilege below belongs to the `root` privilege group. Custom roles can li
 | `Sys.ACME.Config.Domain.Remove` | `/nodes/<node>` | Delete an `acmedomain<n>` option of the node config |
 | `Sys.KernelModules.Audit` | `/nodes/<node>` | Read the node's persistent kernel module list and loaded status |
 | `Sys.KernelModules.Modify` | `/nodes/<node>` | Set the node's persistent kernel module list and load its allowlisted modules |
+| `Sys.HostNetwork.Audit` | `/nodes/<node>` | Read the configured uplink, DHCP settings and masquerading rules |
+| `Sys.HostNetwork.Modify` | `/nodes/<node>` | Stage host network changes for a later reload |
 | `Sys.SRIOV.Audit` | `/nodes/<node>` | Read the desired configuration and current VF PCI addresses, MACs, drivers, and Linux names with `GET /nodes/<node>/sriov/<ifname>` |
 | `Sys.SRIOV.Modify` | `/nodes/<node>` | Apply and save an SR-IOV declaration with `PUT` or disable the managed VFs and remove the declaration with `DELETE` on the same path |
 | `Sys.HostArtifacts.Audit` | `/nodes/<node>` | Read the installed record and the live file state of a host artifact target on the node |
@@ -204,6 +206,20 @@ The OpenTofu overlay module in `agoodkind/configs` writes each host's `/etc/pve-
 `PUT` removes duplicate names, then runs `/sbin/modprobe -- <name>` for each accepted name in request order. `PUT` writes the accepted names to the persistent module file, one per line, only after every command exits 0. A `modprobe` failure stops the request with an error containing the module name and standard error. The persistent file retains its pre-request content. Modules loaded before the failure remain loaded. A successful request returns the `GET` result. `PUT` never unloads a module. A failed `modinfo -n` check rejects the request with the existing condition message plus any nonempty standard error.
 
 At boot, `systemd-modules-load.service` reads `/etc/modules-load.d` before `pve-guests.service` starts guests.
+
+## Host network methods
+
+Each endpoint supports `GET` and `PUT` under `/nodes/<node>/host-network`. A read returns the configured values or `null` when the node lacks a declaration. A write requires every field and stages the settings on disk. Network and service reloads activate the corresponding changes.
+
+| Endpoint | Fields | Scope |
+| --- | --- | --- |
+| `bridges/<name>` | `port`, `autostart`, `dhcp4`, `slaac`, `stp`, `forward_delay` | One uplink bridge per node |
+| `dhcp` | `wait`, `use_dns` | Node-wide DHCP startup and DNS requests |
+| `masquerade` | `interface`, `table_name`, `ipv4_cidr`, `ipv6_cidr`, `conntrack_zone` | One dedicated nftables configuration and its service stop action |
+
+The bridge requires an existing `source /etc/network/interfaces.d/*` directive. The module manages only the uplink definition in the included directory. It rejects duplicate bridge definitions, including pending Proxmox edits.
+
+The DHCP client must use a single global request list. The masquerade endpoint accepts only the dedicated table layout and its matching service drop-in. It rejects table renames and unrelated firewall rules. The node checks new rules with `nft --check` before installation.
 
 ## Host artifact methods
 

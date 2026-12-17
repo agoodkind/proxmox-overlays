@@ -17,6 +17,7 @@ Stock Proxmox VE restricts these operations to `root@pam`. The overlay adds a pr
 - `Sys.ACME.Certificate.Order`, `Renew`, and `Revoke` manage the certificate of one node.
 - Four `Sys.ACME.Config` privileges read and change only the ACME options of one node.
 - `Sys.KernelModules.Audit` reads one node's persistent kernel module list. `Sys.KernelModules.Modify` sets the list and loads allowlisted modules.
+- `Sys.HostNetwork.Audit` reads a node's uplink, DHCP settings and masquerading rules. `Sys.HostNetwork.Modify` stages changes to these settings.
 - `Sys.SRIOV.Audit` reads a node's SR-IOV configuration and current virtual functions. `Sys.SRIOV.Modify` declares and removes virtual functions.
 - Host configuration methods verify trusted builds and install files within a target policy. Separate secret fields support rotation without rebuilding the configuration archive.
 
