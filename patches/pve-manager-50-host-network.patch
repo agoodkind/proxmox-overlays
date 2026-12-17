@@ -1,0 +1,531 @@
+diff --git a/PVE/API2/HostNetwork.pm b/PVE/API2/HostNetwork.pm
+new file mode 100644
+index 0000000..7978334
+--- /dev/null
++++ b/PVE/API2/HostNetwork.pm
+@@ -0,0 +1,128 @@
++package PVE::API2::HostNetwork;
++
++use strict;
++use warnings;
++
++use PVE::HostNetwork;
++use PVE::INotify;
++use PVE::JSONSchema qw(get_standard_option);
++use PVE::Tools qw(lock_file run_command);
++
++use base qw(PVE::RESTHandler);
++
++my $interface = { type => 'string', pattern => '^[a-zA-Z][a-zA-Z0-9_]{0,14}$' };
++my $flag = { type => 'boolean' };
++
++sub with_network_lock {
++    my ($action) = @_;
++    my $value = lock_file('/run/lock/pve-host-network.lock', 10, $action);
++    die $@ if $@;
++    return $value;
++}
++
++sub register_settings {
++    my ($kind, $path, $settings) = @_;
++    my $target = { node => get_standard_option('pve-node') };
++    $target->{name} = $interface if $kind eq 'bridge';
++    my $service = PVE::HostNetwork->new(
++        '/etc',
++        sub {
++            my ($rules) = @_;
++            run_command(['/usr/sbin/nft', '--check', '--file', '-'], input => $rules);
++        },
++    );
++
++    __PACKAGE__->register_method({
++        name => "get_host_$kind",
++        path => $path,
++        method => 'GET',
++        description => "Read configured $kind settings on a node.",
++        permissions => { check => ['perm', '/nodes/{node}', ['Sys.HostNetwork.Audit']] },
++        protected => 1,
++        proxyto => 'node',
++        parameters => { additionalProperties => 0, properties => $target },
++        returns => { type => 'object', optional => 1, properties => $settings },
++        code => sub {
++            my ($param) = @_;
++            return with_network_lock(sub {
++                return $service->read($kind, PVE::INotify::nodename(), $param->{name});
++            });
++        },
++    });
++
++    __PACKAGE__->register_method({
++        name => "set_host_$kind",
++        path => $path,
++        method => 'PUT',
++        description => "Stage $kind settings for activation by a network or service reload.",
++        permissions => { check => ['perm', '/nodes/{node}', ['Sys.HostNetwork.Modify']] },
++        protected => 1,
++        proxyto => 'node',
++        parameters => {
++            additionalProperties => 0,
++            properties => { %$target, %$settings },
++        },
++        returns => { type => 'null' },
++        code => sub {
++            my ($param) = @_;
++            my $desired = { map { $_ => $param->{$_} } keys %$settings };
++            with_network_lock(sub {
++                $service->stage($kind, PVE::INotify::nodename(), $param->{name}, $desired);
++            });
++            return undef;
++        },
++    });
++}
++
++register_settings(
++    'bridge',
++    'bridges/{name}',
++    {
++        port => { %$interface, description => 'Physical port for this bridge.' },
++        autostart => { %$flag, description => 'Bring up this bridge at boot.' },
++        dhcp4 => { %$flag, description => 'Request an IPv4 lease.' },
++        slaac => {
++            %$flag,
++            description => 'Accept IPv6 router advertisements and configure an address.',
++        },
++        stp => { %$flag, description => 'Enable spanning tree.' },
++        forward_delay => {
++            type => 'integer',
++            minimum => 0,
++            maximum => 30,
++            description => 'Forward delay in seconds.',
++        },
++    },
++);
++
++register_settings(
++    'dhcp',
++    'dhcp',
++    {
++        wait => { %$flag, description => 'Wait for a lease while bringing up interfaces.' },
++        use_dns => { %$flag, description => 'Request DNS settings from DHCP.' },
++    },
++);
++
++register_settings(
++    'masquerade',
++    'masquerade',
++    {
++        interface => { %$interface, description => 'External network interface.' },
++        table_name => {
++            type => 'string',
++            pattern => '^[a-z][a-z0-9_]{0,30}$',
++            description => 'Name of the dedicated inet table.',
++        },
++        ipv4_cidr => { type => 'string', description => 'Internal IPv4 network.' },
++        ipv6_cidr => { type => 'string', description => 'Internal IPv6 network.' },
++        conntrack_zone => {
++            type => 'integer',
++            minimum => 1,
++            maximum => 65535,
++            description => 'Connection tracking zone for guest firewall bridges.',
++        },
++    },
++);
++
++1;
+diff --git a/PVE/API2/Makefile b/PVE/API2/Makefile
+index 340766d..d5513ae 100644
+--- a/PVE/API2/Makefile
++++ b/PVE/API2/Makefile
+@@ -15,6 +15,7 @@ PERLSOURCE = 			\
+ 	HAConfig.pm		\
+ 	Hardware.pm		\
+ 	HostArtifacts.pm	\
++	HostNetwork.pm		\
+ 	KernelModules.pm	\
+ 	Network.pm		\
+ 	NodeConfig.pm		\
+diff --git a/PVE/API2/Nodes.pm b/PVE/API2/Nodes.pm
+index 188dad3..7caf27f 100644
+--- a/PVE/API2/Nodes.pm
++++ b/PVE/API2/Nodes.pm
+@@ -50,6 +50,7 @@ use PVE::API2::Certificates;
+ use PVE::API2::Disks;
+ use PVE::API2::Firewall::Host;
+ use PVE::API2::HostArtifacts;
++use PVE::API2::HostNetwork;
+ use PVE::API2::KernelModules;
+ use PVE::API2::SRIOV;
+ use PVE::API2::Hardware;
+@@ -208,6 +209,11 @@ __PACKAGE__->register_method({
+     path => 'kernel-modules',
+ });
+ 
++__PACKAGE__->register_method({
++    subclass => "PVE::API2::HostNetwork",
++    path => 'host-network',
++});
++
+ __PACKAGE__->register_method({
+     subclass => "PVE::API2::SRIOV",
+     path => 'sriov',
+@@ -257,6 +263,7 @@ __PACKAGE__->register_method({
+             { name => 'dns' },
+             { name => 'firewall' },
+             { name => 'hardware' },
++            { name => 'host-network' },
+             { name => 'hosts' },
+             { name => 'journal' },
+             { name => 'lxc' },
+diff --git a/PVE/HostNetwork.pm b/PVE/HostNetwork.pm
+new file mode 100644
+index 0000000..cabe2d0
+--- /dev/null
++++ b/PVE/HostNetwork.pm
+@@ -0,0 +1,335 @@
++package PVE::HostNetwork;
++
++use strict;
++use warnings;
++
++use File::Basename qw(dirname);
++use File::Path qw(make_path);
++use File::Temp qw(tempfile);
++use JSON::PP qw(decode_json);
++use Socket qw(AF_INET AF_INET6 inet_pton);
++
++my $json = JSON::PP->new->canonical->pretty;
++my $ifname = qr/[a-zA-Z][a-zA-Z0-9_]{0,14}/;
++my $table = qr/[a-z][a-z0-9_]{0,30}/;
++my $policy = 'network/ifupdown2/policy.d/dhcp.json';
++my $client = 'dhcp/dhclient.conf';
++my $nft = 'nftables.conf';
++
++sub new {
++    my ($class, $root, $check_rules) = @_;
++    return bless { root => $root, check_rules => $check_rules }, $class;
++}
++
++sub contents {
++    my ($self, $file) = @_;
++    my $path = "$self->{root}/$file";
++    die "Refusing symbolic link $path.\n" if -l $path;
++    return undef if !-e $path && $!{ENOENT};
++    die "Expected a regular file at $path.\n" if !-f $path;
++
++    open(my $fh, '<', $path) or die "Cannot open $path: $!\n";
++    local $/;
++    my $data = <$fh>;
++    die "Cannot read $path: $!\n" if !defined($data);
++    close($fh) or die "Cannot close $path: $!\n";
++    return $data;
++}
++
++sub install {
++    my ($self, $file, $data) = @_;
++    my $path = "$self->{root}/$file";
++    if (!defined($data)) {
++        unlink($path) or die "Cannot undo creation of $path: $!\n";
++        return;
++    }
++    my $dir = dirname($path);
++    make_path($dir) if !-d $dir;
++    my ($fh, $tmp) = tempfile('.host-network-XXXXXXXX', DIR => $dir, UNLINK => 1);
++    print {$fh} $data or die "Cannot write $tmp: $!\n";
++    close($fh) or die "Cannot close $tmp: $!\n";
++    chmod($file eq $nft ? 0755 : 0644, $tmp) or die "Cannot set permissions on $tmp: $!\n";
++    rename($tmp, $path) or die "Cannot install $path: $!\n";
++}
++
++sub commit_files {
++    my ($self, $files) = @_;
++    my %old = map { $_ => $self->contents($_) } keys %$files;
++    my @changed;
++    eval {
++        for my $file (sort keys %$files) {
++            next if defined($old{$file}) && $old{$file} eq $files->{$file};
++            $self->install($file, $files->{$file});
++            push @changed, $file;
++        }
++    };
++    if (my $error = $@) {
++        for my $file (reverse @changed) {
++            eval { $self->install($file, $old{$file}); };
++            $error .= "Rollback failed for $file: $@" if $@;
++        }
++        die $error;
++    }
++}
++
++sub bridge_file {
++    my ($node) = @_;
++    die "Invalid node name.\n" if $node !~ /\A([A-Za-z0-9][A-Za-z0-9.-]*)\z/;
++    return "network/interfaces.d/$1-uplink";
++}
++
++sub bridge_text {
++    my ($name, $fields) = @_;
++    die "Expected a forward delay between 0 and 30.\n"
++        if $fields->{forward_delay} !~ /\A(?:0|[1-9][0-9]?)\z/ || $fields->{forward_delay} > 30;
++    my $method = $fields->{dhcp4} ? 'dhcp' : 'manual';
++    my $stp = $fields->{stp} ? 'on' : 'off';
++    my $ra = $fields->{slaac} ? 2 : 0;
++    my $data = $fields->{autostart} ? "auto $name\n" : '';
++    return
++        $data
++        . "iface $name inet $method\n"
++        . "\tbridge-ports $fields->{port}\n"
++        . "\tbridge-stp $stp\n"
++        . "\tbridge-fd $fields->{forward_delay}\n"
++        . "\taccept-ra $ra\n"
++        . "\tautoconf "
++        . ($fields->{slaac} ? 1 : 0) . "\n";
++}
++
++sub without_header {
++    my ($data) = @_;
++    $data =~ s/\A(?:[ \t]*(?:#[^\n]*)?\n)*//;
++    return $data;
++}
++
++sub read_bridge {
++    my ($self, $node, $name) = @_;
++    my $file = bridge_file($node);
++    my $data = $self->contents($file);
++    return undef if !defined($data);
++    my $text = without_header($data);
++    my ($method) = $text =~ /^iface \Q$name\E inet (dhcp|manual)$/m;
++    my ($port) = $text =~ /^\s*bridge-ports ($ifname)$/m;
++    my ($stp) = $text =~ /^\s*bridge-stp (on|off)$/m;
++    my ($delay) = $text =~ /^\s*bridge-fd ([0-9]{1,2})$/m;
++    my ($auto) = $text =~ /^\s*autoconf ([01])$/m;
++    die "Unknown uplink or conflicting bridge in $file.\n"
++        if !defined($method)
++        || !defined($port)
++        || !defined($stp)
++        || !defined($delay)
++        || !defined($auto);
++
++    my $fields = {
++        port => $port,
++        autostart => $text =~ /^auto / ? 1 : 0,
++        dhcp4 => $method eq 'dhcp' ? 1 : 0,
++        slaac => int($auto),
++        stp => $stp eq 'on' ? 1 : 0,
++        forward_delay => int($delay),
++    };
++    die "Unsupported settings in $file.\n" if bridge_text($name, { %$fields }) ne $text;
++    $self->check_bridge($node, $name, $fields->{port});
++    return $fields;
++}
++
++sub check_bridge {
++    my ($self, $node, $name, $port) = @_;
++    die "Invalid bridge port.\n" if $port !~ /\A$ifname\z/ || $name eq $port;
++    my $main = $self->contents('network/interfaces');
++    die "Include /etc/network/interfaces.d/* in /etc/network/interfaces.\n"
++        if !defined($main) || $main !~ m{^\s*source\s+/etc/network/interfaces\.d/\*\s*$}m;
++    my $dir = "$self->{root}/network/interfaces.d";
++    opendir(my $dh, $dir) or die "Cannot open $dir: $!\n";
++    my @sources = ('network/interfaces', 'network/interfaces.new');
++    while (my $entry = readdir($dh)) {
++        next if $entry =~ /^\./;
++        die "Unsupported file name in $dir.\n" if $entry !~ /\A([a-zA-Z0-9._-]+)\z/;
++        $entry = $1;
++        push @sources, "network/interfaces.d/$entry";
++    }
++    closedir($dh);
++    for my $source (@sources) {
++        next if $source eq bridge_file($node);
++        my $text = $self->contents($source);
++        next if !defined($text);
++        die "Pending interfaces must include /etc/network/interfaces.d/*.\n"
++            if $source eq 'network/interfaces.new'
++            && $text !~ m{^\s*source\s+/etc/network/interfaces\.d/\*\s*$}m;
++        die "Bridge $name already belongs to $source.\n"
++            if $text =~ /^\s*iface\s+\Q$name\E\s/m;
++    }
++}
++
++my @requested =
++    qw(subnet-mask broadcast-address time-offset routers interface-mtu rfc3442-classless-static-routes ntp-servers);
++my @dns = qw(domain-name domain-name-servers domain-search);
++
++my $request_line = qr/^request\s+([a-zA-Z0-9.,\s_-]+);/m;
++
++sub client_options {
++    my ($text) = @_;
++    my @lists = $text =~ /$request_line/g;
++    die "Expected one global DHCP request in $client.\n"
++        if @lists != 1 || $text =~ /^[^#\n]*[{}]/m;
++    my @options = split(/\s*,\s*/, $lists[0]);
++    die "Invalid DHCP request in $client.\n" if grep { !/^[\w.-]+\z/ } @options;
++    return @options;
++}
++
++sub client_text {
++    my ($text, $dns_enabled) = @_;
++    if (!defined($text)) {
++        $text =
++            "option rfc3442-classless-static-routes code 121 = array of unsigned integer 8;\n\n"
++            . "send host-name = gethostname();\n"
++            . "request "
++            . join(', ', @requested) . ";\n";
++    }
++    my %managed = map { $_ => 1 } @dns;
++    my @options = grep { !$managed{$_} } client_options($text);
++    push @options, @dns if $dns_enabled;
++    die "DHCP requires at least one requested option.\n" if !@options;
++    my $line = "request " . join(', ', @options) . ";";
++    $text =~ s/$request_line/$line/;
++    return $text;
++}
++
++sub read_dhcp {
++    my ($self) = @_;
++    my $config = $self->contents($policy);
++    return undef if !defined($config);
++    my $request = $self->contents($client);
++    die "Missing DHCP client configuration in $client.\n" if !defined($request);
++    my $settings = decode_json($config);
++    my $wait = $settings->{dhcp}->{defaults}->{'dhcp-wait'};
++    die "Expected yes or no for dhcp-wait in $policy.\n"
++        if !defined($wait) || $wait !~ /^(yes|no)\z/;
++    my %options = map { $_ => 1 } client_options($request);
++    my $count = grep { $options{$_} } @dns;
++    die "Incomplete DNS option set in $client.\n" if $count && $count != @dns;
++    return { wait => $wait eq 'yes' ? 1 : 0, use_dns => $count ? 1 : 0 };
++}
++
++sub dropin {
++    my ($name) = @_;
++    die "Invalid table name.\n" if $name !~ /\A($table)\z/;
++    my $slug = $1;
++    $slug =~ tr/_/-/;
++    return "systemd/system/nftables.service.d/$slug.conf";
++}
++
++sub check_network {
++    my ($network, $family) = @_;
++    my $bits = $family == AF_INET ? 32 : 128;
++    die "Invalid network prefix.\n" if $network !~ m{\A([a-fA-F0-9:.]+)/([0-9]{1,3})\z};
++    my ($address, $prefix) = ($1, $2);
++    my $packed = inet_pton($family, $address);
++    die "Expected a network address and valid prefix length.\n"
++        if !defined($packed) || $prefix > $bits || substr(unpack('B*', $packed), $prefix) =~ /1/;
++}
++
++sub rules {
++    my ($fields) = @_;
++    my $name = $fields->{table_name};
++    my $interface = $fields->{interface};
++    die "Invalid interface name.\n" if $interface !~ /\A$ifname\z/;
++    die "Invalid table name.\n" if $name !~ /\A$table\z/;
++    die "Expected a connection tracking zone between 1 and 65535.\n"
++        if $fields->{conntrack_zone} !~ /\A[1-9][0-9]{0,4}\z/ || $fields->{conntrack_zone} > 65535;
++    check_network($fields->{ipv4_cidr}, AF_INET);
++    check_network($fields->{ipv6_cidr}, AF_INET6);
++
++    return
++        "table inet $name\ndelete table inet $name\n\ntable inet $name {\n"
++        . "\tchain raw_prerouting {\n"
++        . "\t\ttype filter hook prerouting priority raw; policy accept;\n"
++        . "\t\tiifname \"fwbr*\" ct zone set $fields->{conntrack_zone}\n"
++        . "\t}\n\n\tchain postrouting {\n"
++        . "\t\ttype nat hook postrouting priority srcnat; policy accept;\n"
++        . "\t\toifname \"$interface\" ip saddr $fields->{ipv4_cidr} masquerade\n"
++        . "\t\toifname \"$interface\" ip6 saddr $fields->{ipv6_cidr} masquerade\n"
++        . "\t}\n}\n";
++}
++
++sub stop_rule {
++    my ($name) = @_;
++    return "[Service]\nExecStop=\nExecStop=/usr/sbin/nft delete table inet $name\n";
++}
++
++sub read_masquerade {
++    my ($self) = @_;
++    my $data = $self->contents($nft);
++    return undef if !defined($data);
++    my $text = without_header($data);
++    my ($name) = $text =~ /^table inet ($table)$/m;
++    my ($zone) = $text =~ /ct zone set ([0-9]+)$/m;
++    my ($interface, $ipv4) = $text =~ /oifname "($ifname)" ip saddr (\S+) masquerade/;
++    my ($ipv6) = $text =~ /ip6 saddr (\S+) masquerade/;
++    die "Cannot manage unrelated rules in $nft.\n"
++        if !defined($name) || !defined($zone) || !defined($interface) || !defined($ipv6);
++
++    my $fields = {
++        table_name => $name,
++        interface => $interface,
++        ipv4_cidr => $ipv4,
++        ipv6_cidr => $ipv6,
++        conntrack_zone => int($zone),
++    };
++    die "Unsupported rules in $nft.\n" if rules({ %$fields }) ne $text;
++    my $file = dropin($name);
++    my $unit = $self->contents($file);
++    die "Expected a stop action scoped to $name in $file.\n"
++        if !defined($unit) || without_header($unit) ne stop_rule($name);
++    return $fields;
++}
++
++sub read {
++    my ($self, $kind, $node, $name) = @_;
++    if ($kind eq 'bridge') {
++        die "Invalid bridge name.\n" if $name !~ /\A$ifname\z/;
++        return $self->read_bridge($node, $name);
++    }
++    return $self->read_dhcp() if $kind eq 'dhcp';
++    return $self->read_masquerade() if $kind eq 'masquerade';
++    die "Unknown host network setting.\n";
++}
++
++sub stage {
++    my ($self, $kind, $node, $name, $fields) = @_;
++    my $current = $self->read($kind, $node, $name);
++    if ($kind eq 'bridge' && (!$current || $fields->{port} ne $current->{port})) {
++        $self->check_bridge($node, $name, $fields->{port});
++    }
++    if ($current && !grep { $current->{$_} ne $fields->{$_} } keys %$current) {
++        return;
++    }
++
++    if ($kind eq 'bridge') {
++        my $file = bridge_file($node);
++        $self->commit_files({ $file => bridge_text($name, $fields) });
++    } elsif ($kind eq 'dhcp') {
++        my $settings = $current ? decode_json($self->contents($policy)) : {};
++        $settings->{dhcp}->{defaults}->{'dhcp-wait'} = $fields->{wait} ? 'yes' : 'no';
++        $self->commit_files({
++            $policy => $json->encode($settings),
++            $client => client_text($self->contents($client), $fields->{use_dns}),
++        });
++    } else {
++        my $table_name = $fields->{table_name};
++        my $unit = dropin($table_name);
++        die "Cannot rename a managed table.\n" if $current && $table_name ne $current->{table_name};
++        die "Existing service drop-in conflicts with $table_name.\n"
++            if !$current && defined($self->contents($unit));
++        my $config = rules($fields);
++        $self->{check_rules}->($config);
++        $self->commit_files({
++            $nft => "#!/usr/sbin/nft -f\n$config",
++            $unit => stop_rule($table_name),
++        });
++    }
++    return;
++}
++
++1;
+diff --git a/PVE/Makefile b/PVE/Makefile
+index 9f409cf..8d77a04 100644
+--- a/PVE/Makefile
++++ b/PVE/Makefile
+@@ -12,6 +12,7 @@ PERLSOURCE = 			\
+ 	ExtMetric.pm		\
+ 	HTTPServer.pm		\
+ 	HostArtifacts.pm	\
++	HostNetwork.pm		\
+ 	Jobs.pm			\
+ 	NodeConfig.pm		\
+ 	PullMetric.pm		\

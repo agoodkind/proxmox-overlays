@@ -37,6 +37,8 @@ Every privilege below belongs to the `root` privilege group. Custom roles can li
 | `Sys.ACME.Config.Domain.Remove` | `/nodes/<node>` | Delete an `acmedomain<n>` option of the node config |
 | `Sys.KernelModules.Audit` | `/nodes/<node>` | Read the node's persistent kernel module list and loaded status |
 | `Sys.KernelModules.Modify` | `/nodes/<node>` | Set the node's persistent kernel module list and load its allowlisted modules |
+| `Sys.HostNetwork.Audit` | `/nodes/<node>` | Read saved host network settings with `GET` |
+| `Sys.HostNetwork.Modify` | `/nodes/<node>` | Save host network settings with `PUT` |
 | `Sys.SRIOV.Audit` | `/nodes/<node>` | Read the desired configuration and current VF PCI addresses, MACs, drivers, and Linux names with `GET /nodes/<node>/sriov/<ifname>` |
 | `Sys.SRIOV.Modify` | `/nodes/<node>` | Apply and save an SR-IOV declaration with `PUT` or disable the managed VFs and remove the declaration with `DELETE` on the same path |
 | `Sys.HostArtifacts.Audit` | `/nodes/<node>` | Read the installed record and the live file state of a host artifact target on the node |
@@ -204,6 +206,36 @@ The OpenTofu overlay module in `agoodkind/configs` writes each host's `/etc/pve-
 `PUT` removes duplicate names, then runs `/sbin/modprobe -- <name>` for each accepted name in request order. `PUT` writes the accepted names to the persistent module file, one per line, only after every command exits 0. A `modprobe` failure stops the request with an error containing the module name and standard error. The persistent file retains its pre-request content. Modules loaded before the failure remain loaded. A successful request returns the `GET` result. `PUT` never unloads a module. A failed `modinfo -n` check rejects the request with the existing condition message plus any nonempty standard error.
 
 At boot, `systemd-modules-load.service` reads `/etc/modules-load.d` before `pve-guests.service` starts guests.
+
+## Host network methods
+
+Each host network endpoint uses the base path `/nodes/{node}/host-network`. A `GET` request returns the saved settings or `null` if the node lacks a configuration for that endpoint.
+
+A `PUT` request must include every field for the selected endpoint. The node saves the settings without restarting services.
+
+| Endpoint | Required fields | When changes take effect |
+| --- | --- | --- |
+| `bridges/{name}` | `port`, `autostart`, `dhcp4`, `slaac`, `stp`, `forward_delay` | The node reloads its network configuration. |
+| `dhcp` | `wait`, `use_dns` | The node starts the DHCP client. |
+| `masquerade` | `interface`, `table_name`, `ipv4_cidr`, `ipv6_cidr`, `conntrack_zone` | The firewall service loads the new rules. |
+
+### Uplink bridge
+
+The overlay manages one bridge that connects the node to the external network. It saves the bridge definition in a separate file.
+
+Both the active and pending network configurations must include [source /etc/network/interfaces.d/*](../patches/pve-manager-50-host-network.patch#L325). The API rejects duplicate bridge definitions, including pending Proxmox changes.
+
+### DHCP policy
+
+The node uses one DHCP policy for all interfaces. `wait` controls whether the node waits for a lease when it starts an interface. `use_dns` controls whether the client requests DNS settings.
+
+The client must use one global request list. If the client requests DNS settings, the list must include the domain name, name servers, and search domains.
+
+### Address translation
+
+Masquerading lets guests share the external interface's address. The overlay manages one dedicated firewall table. The firewall service must remove only that table when it stops.
+
+The API rejects attempts to rename the table or overwrite unrelated rules. The node checks new rules with `nft --check` before saving them.
 
 ## Host artifact methods
 
