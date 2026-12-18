@@ -1,8 +1,7 @@
 To: root
-Subject: Proxmox overlay blocked an update on {{host}}
-Content-Type: text/plain; charset=UTF-8
+Subject: {{subject}}
+MIME-Version: 1.0
+Content-Type: application/vnd.send-email+json
+Content-Transfer-Encoding: base64
 
-APT stopped before installing packages on {{host}}.
-
-{{error}}
-{{packages}}
+{{report}}
