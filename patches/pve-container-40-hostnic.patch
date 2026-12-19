@@ -111,15 +111,13 @@ index 7beabaa..2bb04fa 100644
          warn "problem with monitor socket, but continuing anyway: $err\n";
      } elsif (!$success) {
          print_ct_stderr_log($vmid);
-@@ -3418,5 +3479,8 @@ sub vm_start {
+@@ -3418,3 +3479,6 @@ sub vm_start {
      }
  
 +    my $attachment_lock = lock_hostnics_for_start($conf);
 +    check_hostnic_links($conf, '/sys/class/net');
 +
      update_lxc_config($vmid, $conf);
- 
-     eval {
 @@ -3425,6 +3489,12 @@ sub vm_start {
      };
      warn "lxc.idmap: $@" if $@;
