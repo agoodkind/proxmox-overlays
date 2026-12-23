@@ -5,6 +5,7 @@ use Cwd qw(getcwd);
 use File::Temp qw(tempdir);
 use File::Path qw(make_path);
 use FindBin;
+use JSON::PP ();
 use Test::More;
 
 my $root = tempdir(CLEANUP => 1);
@@ -170,7 +171,9 @@ is_deeply(\@activated, [qw(nic1 nic1 nic1)], 'reactivates the previous settings'
 eval { $port->stage('ethernet', $node, 'nic3', $saved); };
 like($@, qr/Missing Ethernet/, 'rejects an unconfigured port');
 my $manual = { autostart => 0 };
-is_deeply($port->read('ethernet', $node, 'nic2'), $manual, 'imports an unnumbered port');
+my $unnumbered = $port->read('ethernet', $node, 'nic2');
+is(JSON::PP::encode_json($unnumbered->{autostart}), '0', 'the API returns a numeric disabled flag');
+is_deeply($unnumbered, $manual, 'imports an unnumbered port');
 for my $settings (
     { cidr => '192.0.2.12/24', autostart => 1 },
     { cidr6 => '2001:db8::12/64', gateway6 => '2001:db8::1', autostart => 1 }, $manual,
@@ -194,4 +197,62 @@ write_text('network/interfaces.new', $static);
 eval { $port->stage('ethernet', $node, 'nic1', $saved); };
 like($@, qr/pending network/, 'leaves pending Proxmox changes alone');
 is($port->contents($interfaces), $updated, 'rejected changes preserve the original file');
+
+unlink("$etc/network/interfaces.new") or die "Cannot clear pending network edits: $!\n";
+my $split =
+    "auto nic1\niface nic1 inet static\n"
+    . "\taddress 192.0.2.10/24\n\tgateway 192.0.2.1\n\tmtu 1500\n"
+    . "\n# IPv6 settings\niface nic1 inet6 static\n"
+    . "\taddress 2001:db8::10/64\n\taccept-ra 2\n\tautoconf 1\n"
+    . "\nauto nic2\niface nic2 inet manual\nsource /etc/network/interfaces.d/*\n";
+write_text($interfaces, $split);
+@activated = ();
+my $separate = $port->read('ethernet', $node, 'nic1');
+is(JSON::PP::encode_json($separate->{autostart}), '1', 'the API returns a numeric autostart flag');
+is_deeply($separate, $saved, 'imports the IPv4 and IPv6 blocks as one port');
+$port->stage('ethernet', $node, 'nic1', $saved);
+$port->stage('ethernet', $node, 'nic2', { autostart => 1 });
+is_deeply(\@activated, [], 'unchanged static and manual ports stay up');
+is($port->contents($interfaces), $split, 'an identical update preserves both blocks');
+
+my $dual = { %$changed, cidr => '192.0.2.11/24', gateway6 => '2001:db8::1' };
+$port->stage('ethernet', $node, 'nic1', $dual);
+my $next = $split;
+$next =~ s/^auto nic1\n//;
+$next =~ s/192\.0\.2\.10/192.0.2.11/;
+$next =~ s/inet6 static\n/inet6 static\n\tgateway 2001:db8::1\n/;
+$next =~ s/::10/::11/;
+is($port->contents($interfaces), $next, 'each address and gateway stays with its address family');
+is_deeply($port->read('ethernet', $node, 'nic1'), $dual, 'reads both updated blocks');
+is_deeply(\@activated, ['nic1'], 'both family updates activate one port once');
+eval { $port->stage('ethernet', $node, 'nic1', $saved); };
+like($@, qr/activation failed/, 'reports activation failure after editing both blocks');
+is($port->contents($interfaces), $next, 'restores both blocks on activation failure');
+is_deeply(\@activated, [qw(nic1 nic1 nic1)], 'reactivates only the selected port on rollback');
+
+my $ipv4 = { autostart => 0, cidr => '192.0.2.11/24', gateway => '192.0.2.1' };
+$port->stage('ethernet', $node, 'nic1', $ipv4);
+like(
+    $port->contents($interfaces),
+    qr/iface nic1 inet6 manual\n\taccept-ra 2\n\tautoconf 1/,
+    'removing the static IPv6 address preserves its settings',
+);
+is_deeply($port->read('ethernet', $node, 'nic1'), $ipv4, 'the IPv4 block remains active');
+$port->stage('ethernet', $node, 'nic1', $saved);
+is($port->contents($interfaces), $split, 'reinstates the IPv6 address under its original header');
+
+for my $conflict (
+    "iface nic1 inet manual\n",
+    "iface nic1 inet6 static\n\taddress 2001:db8::11/64\n",
+    "iface nic1 inet dhcp\n",
+) {
+    write_text($interfaces, $split . $conflict);
+    eval { $port->stage('ethernet', $node, 'nic1', $manual); };
+    like($@, qr/Ethernet stanza/, 'rejects duplicate or unsupported interface blocks');
+    is($port->contents($interfaces), $split . $conflict, 'rejected edits leave the file intact');
+}
+my $mixed = $static . "iface nic1 inet6 manual\n";
+write_text($interfaces, $mixed);
+eval { $port->stage('ethernet', $node, 'nic1', $manual); };
+like($@, qr/address family/, 'rejects a combined block next to a separate IPv6 block');
 done_testing();

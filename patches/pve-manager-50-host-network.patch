@@ -246,7 +246,7 @@ new file mode 100644
 index 0000000..cabe2d0
 --- /dev/null
 +++ b/PVE/HostNetwork.pm
-@@ -0,0 +1,469 @@
+@@ -0,0 +1,497 @@
 +package PVE::HostNetwork;
 +
 +use strict;
@@ -415,36 +415,23 @@ index 0000000..cabe2d0
 +    my $original = $self->contents($file);
 +    die "Missing $file.\n" if !defined($original);
 +    my @lines = split(/\n/, $original, -1);
-+    my ($current, $position, $auto, $port) = parse_ethernet($name, \@lines);
++    my ($current, $blocks, $auto) = parse_ethernet($name, \@lines);
 +    return $current if !$desired;
 +
 +    check_ethernet($desired);
-+    my @insert;
-+    for my $key (qw(cidr gateway cidr6 gateway6)) {
-+        my $value = $desired->{$key};
-+        my $index = $position->{$key};
-+        if (!defined($value)) {
-+            $lines[$index] = undef if defined($index);
-+        } elsif (defined($index)) {
-+            $lines[$index] =~ s/\S+\s*$/$value/ if $current->{$key} ne $value;
-+        } else {
-+            my $option = $key =~ /^cidr/ ? 'address' : 'gateway';
-+            push @insert, "\t$option $value";
-+        }
-+    }
++    die "Invalid autostart flag.\n" if $desired->{autostart} !~ /\A[01]\z/;
 +    if ($current->{autostart} != $desired->{autostart}) {
 +        if (defined($auto)) {
 +            $lines[$auto] = undef;
 +        } else {
++            my $port = $blocks->[0]->{header};
 +            $lines[$port] = "auto $name\n$lines[$port]";
 +        }
 +    }
-+    my $family = $desired->{cidr} ? 'inet' : $desired->{cidr6} ? 'inet6' : 'inet';
-+    my $method = $desired->{cidr} || $desired->{cidr6} ? 'static' : 'manual';
-+    if (!!$current->{cidr} != !!$desired->{cidr} || !!$current->{cidr6} != !!$desired->{cidr6}) {
-+        $lines[$port] =~ s/inet6?\s+(?:static|manual)\s*$/$family $method/;
++    # Inserting new options in reverse order preserves earlier line numbers.
++    for my $block (reverse @$blocks) {
++        update_ethernet_block(\@lines, $block, @$blocks > 1, $current, $desired);
 +    }
-+    splice(@lines, $port + 1, 0, @insert);
 +    my $next = join("\n", grep { defined($_) } @lines);
 +    return if $next eq $original;
 +    $self->install($file, $next);
@@ -460,11 +447,44 @@ index 0000000..cabe2d0
 +    return;
 +}
 +
++sub update_ethernet_block {
++    my ($lines, $block, $split, $current, $desired) = @_;
++    my $header = $block->{header};
++    my $family = $block->{family};
++    my @keys = qw(cidr gateway cidr6 gateway6);
++    if ($split) {
++        @keys = $family eq 'inet6' ? qw(cidr6 gateway6) : qw(cidr gateway);
++    } elsif (!!$current->{cidr} != !!$desired->{cidr}
++        || !!$current->{cidr6} != !!$desired->{cidr6}) {
++        $family = !$desired->{cidr} && $desired->{cidr6} ? 'inet6' : 'inet';
++    }
++
++    my @insert;
++    for my $key (@keys) {
++        my $value = $desired->{$key};
++        my $index = $block->{position}->{$key};
++        if (!defined($value)) {
++            $lines->[$index] = undef if defined($index);
++        } elsif (defined($index)) {
++            $lines->[$index] =~ s/\S+\s*$/$value/ if $current->{$key} ne $value;
++        } else {
++            my $option = $key =~ /^cidr/ ? 'address' : 'gateway';
++            push @insert, "\t$option $value";
++        }
++    }
++    my $static = grep { defined($desired->{$_}) } @keys;
++    my $method = $static ? 'static' : 'manual';
++    if ($block->{method} ne $method || $block->{family} ne $family) {
++        $lines->[$header] =~ s/inet6?\s+(?:static|manual)\s*$/$family $method/;
++    }
++    splice(@$lines, $header + 1, 0, @insert);
++}
++
 +sub parse_ethernet {
 +    my ($name, $lines) = @_;
-+    my ($port, $auto, $inside, $method);
++    my ($auto, $block);
++    my @blocks;
 +    my %setting;
-+    my %position;
 +    for my $i (0 .. $#$lines) {
 +        my $line = $lines->[$i];
 +        next if $line =~ /^\s*(?:#|$)/;
@@ -477,32 +497,41 @@ index 0000000..cabe2d0
 +                if defined($auto) || $line !~ /^\s*auto\s+\Q$name\E\s*$/;
 +            $auto = $i;
 +        }
-+        $inside = 0 if $line =~ /^\s*(?:iface|auto|allow-\S+|source)\s/;
++        $block = undef if $line =~ /^\s*(?:iface|auto|allow-\S+|source)\s/;
 +        if ($line =~ /^\s*iface\s+\Q$name\E(?:\s|$)/) {
-+            die "Expected one static or manual Ethernet stanza for $name.\n"
-+                if defined($port) || $line !~ /^\s*iface\s+\Q$name\E\s+inet6?\s+(static|manual)\s*$/;
-+            $method = $1;
-+            $port = $i;
-+            $inside = 1;
++            my ($family, $method) = $line =~ /^\s*iface\s+\Q$name\E\s+(inet6?)\s+(static|manual)\s*$/;
++            die "Expected one static or manual Ethernet stanza per family for $name.\n"
++                if !defined($family) || grep { $_->{family} eq $family } @blocks;
++            $block = { header => $i, family => $family, method => $method, position => {} };
++            push @blocks, $block;
 +            next;
 +        }
-+        next if !$inside;
++        next if !$block;
 +        next if $line =~ /^\s*(?:accept-ra|autoconf)\s+[012]\s*$/;
 +        next if $line =~ /^\s*mtu\s+\d+\s*$/;
 +        my ($option, $value) = $line =~ /^\s*(address|gateway)\s+(\S+)\s*$/;
 +        die "Unsupported Ethernet option for $name.\n" if !defined($option);
 +        my $key = $option eq 'address' ? 'cidr' : 'gateway';
 +        $key .= '6' if $value =~ /:/;
-+        die "Duplicate $key for $name.\n" if exists($position{$key});
-+        $position{$key} = $i;
++        die "Duplicate $key for $name.\n" if exists($setting{$key});
++        $block->{position}->{$key} = $i;
 +        $setting{$key} = $value;
 +    }
-+    die "Missing Ethernet configuration for $name.\n" if !defined($port);
-+    die "Expected static addresses or a manual port without addresses.\n"
-+        if ($method eq 'static') != !!($setting{cidr} || $setting{cidr6});
-+    $setting{autostart} = defined($auto) ? 1 : 0;
++    die "Missing Ethernet configuration for $name.\n" if !@blocks;
++    for my $stanza (@blocks) {
++        my $positions = $stanza->{position};
++        if (@blocks > 1) {
++            my @other = $stanza->{family} eq 'inet6' ? qw(cidr gateway) : qw(cidr6 gateway6);
++            die "Mismatched address family in $name $stanza->{family}.\n"
++                if grep { exists($positions->{$_}) } @other;
++        }
++        my $has_address = exists($positions->{cidr}) || exists($positions->{cidr6});
++        die "Expected static addresses or a manual port without addresses.\n"
++            if ($stanza->{method} eq 'static') != $has_address;
++    }
 +    check_ethernet(\%setting);
-+    return (\%setting, \%position, $auto, $port);
++    $setting{autostart} = defined($auto) ? 1 : 0;
++    return (\%setting, \@blocks, $auto);
 +}
 +
 +sub check_ethernet {
@@ -521,7 +550,6 @@ index 0000000..cabe2d0
 +            if !defined($address) || $prefix > ($key eq 'cidr' ? 32 : 128)
 +            || !defined(inet_pton($family, $address));
 +    }
-+    die "Invalid autostart flag.\n" if $settings->{autostart} !~ /\A[01]\z/;
 +}
 +
 +sub check_bridge {

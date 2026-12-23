@@ -229,9 +229,11 @@ A `PUT` request replaces the settings for the selected endpoint. The node stages
 
 Grant Ethernet privileges at the port path. For example, `/nodes/host-a/network/eno1` selects only port `eno1` on `host-a`. The node checks DNS permissions separately.
 
-Import a standalone physical port with one static or manual configuration block. Set `cidr` for IPv4 and `cidr6` for IPv6. Each optional gateway requires an address in the same family. Use `gateway` for IPv4 and `gateway6` for IPv6. Omitting both addresses selects manual mode. Omitting an existing address or gateway removes it.
+Import a standalone physical port with one combined block or separate `inet` and `inet6` blocks. Each block must use `static` or `manual`. The overlay rejects duplicate blocks for a family and rejects addresses in the wrong block when the port has two blocks.
 
-Resolve pending Proxmox network edits before updating a port. The overlay preserves router advertisements, automatic IPv6 configuration and the MTU. If activation fails, it restores the previous file and attempts to reactivate the port.
+Set `cidr` for IPv4 and `cidr6` for IPv6. Each optional gateway requires an address in the same family. Use `gateway` for IPv4 and `gateway6` for IPv6. Omitting an existing address or gateway removes it. With separate blocks, omitting one family’s address switches only its block to `manual`.
+
+Resolve pending Proxmox network edits before updating a port. The overlay preserves comments, router advertisements, automatic IPv6 configuration and the MTU. An identical update skips the file write and port activation. If activation fails, it restores the previous file and attempts to reactivate the port.
 
 ### Uplink bridge
 
