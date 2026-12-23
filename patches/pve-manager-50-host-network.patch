@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000..7978334
 --- /dev/null
 +++ b/PVE/API2/HostNetwork.pm
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,155 @@
 +package PVE::API2::HostNetwork;
 +
 +use strict;
@@ -21,7 +21,7 @@ index 0000000..7978334
 +
 +sub with_network_lock {
 +    my ($action) = @_;
-+    my $value = lock_file('/run/lock/pve-host-network.lock', 10, $action);
++    my $value = lock_file('/etc/network/.pve-interfaces.lock', 10, $action);
 +    die $@ if $@;
 +    return $value;
 +}
@@ -29,13 +29,24 @@ index 0000000..7978334
 +sub register_settings {
 +    my ($kind, $path, $settings) = @_;
 +    my $target = { node => get_standard_option('pve-node') };
++    my $ethernet = $kind eq 'ethernet';
++    my $privilege = $ethernet ? 'Sys.Ethernet' : 'Sys.HostNetwork';
++    my $acl = $ethernet ? '/nodes/{node}/network/{name}' : '/nodes/{node}';
 +    $target->{name} = $interface if $kind eq 'bridge';
++    $target->{name} = { type => 'string', pattern => '^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}$' }
++        if $ethernet;
++    my $check_port = sub {
++        my ($name) = @_;
++        die "Expected a physical Ethernet port.\n"
++            if !-d "/sys/class/net/$name/device" || -e "/sys/class/net/$name/master";
++    };
 +    my $service = PVE::HostNetwork->new(
 +        '/etc',
 +        sub {
 +            my ($rules) = @_;
 +            run_command(['/usr/sbin/nft', '--check', '--file', '-'], input => $rules);
 +        },
++        sub { run_command(['/usr/sbin/ifup', $_[0]]); },
 +    );
 +
 +    __PACKAGE__->register_method({
@@ -43,13 +54,14 @@ index 0000000..7978334
 +        path => $path,
 +        method => 'GET',
 +        description => "Read configured $kind settings on a node.",
-+        permissions => { check => ['perm', '/nodes/{node}', ['Sys.HostNetwork.Audit']] },
++        permissions => { check => ['perm', $acl, ["$privilege.Audit"]] },
 +        protected => 1,
 +        proxyto => 'node',
 +        parameters => { additionalProperties => 0, properties => $target },
 +        returns => { type => 'object', optional => 1, properties => $settings },
 +        code => sub {
 +            my ($param) = @_;
++            $check_port->($param->{name}) if $ethernet;
 +            return with_network_lock(sub {
 +                return $service->read($kind, PVE::INotify::nodename(), $param->{name});
 +            });
@@ -60,8 +72,10 @@ index 0000000..7978334
 +        name => "set_host_$kind",
 +        path => $path,
 +        method => 'PUT',
-+        description => "Stage $kind settings for activation by a network or service reload.",
-+        permissions => { check => ['perm', '/nodes/{node}', ['Sys.HostNetwork.Modify']] },
++        description => $ethernet
++            ? 'Configure an existing Ethernet port.'
++            : "Stage $kind settings for activation by a network or service reload.",
++        permissions => { check => ['perm', $acl, ["$privilege.Modify"]] },
 +        protected => 1,
 +        proxyto => 'node',
 +        parameters => {
@@ -71,6 +85,7 @@ index 0000000..7978334
 +        returns => { type => 'null' },
 +        code => sub {
 +            my ($param) = @_;
++            $check_port->($param->{name}) if $ethernet;
 +            my $desired = { map { $_ => $param->{$_} } keys %$settings };
 +            with_network_lock(sub {
 +                $service->stage($kind, PVE::INotify::nodename(), $param->{name}, $desired);
@@ -79,6 +94,18 @@ index 0000000..7978334
 +        },
 +    });
 +}
++
++register_settings(
++    'ethernet',
++    'ethernet/{name}',
++    {
++        cidr => { type => 'string', optional => 1, description => 'Static IPv4 address with prefix.' },
++        cidr6 => { type => 'string', optional => 1, description => 'Static IPv6 address with prefix.' },
++        gateway => { type => 'string', optional => 1, description => 'IPv4 gateway.' },
++        gateway6 => { type => 'string', optional => 1, description => 'IPv6 gateway.' },
++        autostart => { %$flag, description => 'Bring up this port at boot.' },
++    },
++);
 +
 +register_settings(
 +    'bridge',
@@ -176,12 +203,50 @@ index 188dad3..7caf27f 100644
              { name => 'hosts' },
              { name => 'journal' },
              { name => 'lxc' },
+@@ -1609,8 +1616,12 @@
+     name => 'dns',
+     path => 'dns',
+     method => 'GET',
+     permissions => {
+-        check => ['perm', '/nodes/{node}', ['Sys.Audit']],
++        check => [
++            'or',
++            ['perm', '/nodes/{node}', ['Sys.Audit']],
++            ['perm', '/nodes/{node}', ['Sys.DNS.Audit']],
++        ],
+     },
+     description => "Read DNS settings.",
+     proxyto => 'node',
+@@ -1659,9 +1670,13 @@
+     name => 'update_dns',
+     path => 'dns',
+     method => 'PUT',
+     description => "Write DNS settings.",
+     permissions => {
+-        check => ['perm', '/nodes/{node}', ['Sys.Modify']],
++        check => [
++            'or',
++            ['perm', '/nodes/{node}', ['Sys.Modify']],
++            ['perm', '/nodes/{node}', ['Sys.DNS.Modify']],
++        ],
+     },
+     proxyto => 'node',
+     protected => 1,
+@@ -1697,7 +1712,8 @@
+     code => sub {
+         my ($param) = @_;
+ 
++        die "Invalid DNS search list.\n" if $param->{search} =~ /[\r\n\x00]/;
+         PVE::INotify::update_file('resolvconf', $param);
+ 
+         # postfix copies resolv.conf into its chroot only on start; a reload does not refresh it
+         eval { PVE::Cmd::run(['systemctl', 'try-restart', 'postfix.service']) };
 diff --git a/PVE/HostNetwork.pm b/PVE/HostNetwork.pm
 new file mode 100644
 index 0000000..cabe2d0
 --- /dev/null
 +++ b/PVE/HostNetwork.pm
-@@ -0,0 +1,335 @@
+@@ -0,0 +1,469 @@
 +package PVE::HostNetwork;
 +
 +use strict;
@@ -201,8 +266,8 @@ index 0000000..cabe2d0
 +my $nft = 'nftables.conf';
 +
 +sub new {
-+    my ($class, $root, $check_rules) = @_;
-+    return bless { root => $root, check_rules => $check_rules }, $class;
++    my ($class, $root, $check_rules, $activate) = @_;
++    return bless { root => $root, check_rules => $check_rules, activate => $activate }, $class;
 +}
 +
 +sub contents {
@@ -318,15 +383,11 @@ index 0000000..cabe2d0
 +    return $fields;
 +}
 +
-+sub check_bridge {
-+    my ($self, $node, $name, $port) = @_;
-+    die "Invalid bridge port.\n" if $port !~ /\A$ifname\z/ || $name eq $port;
-+    my $main = $self->contents('network/interfaces');
-+    die "Include /etc/network/interfaces.d/* in /etc/network/interfaces.\n"
-+        if !defined($main) || $main !~ m{^\s*source\s+/etc/network/interfaces\.d/\*\s*$}m;
++sub interface_fragments {
++    my ($self) = @_;
 +    my $dir = "$self->{root}/network/interfaces.d";
 +    opendir(my $dh, $dir) or die "Cannot open $dir: $!\n";
-+    my @sources = ('network/interfaces', 'network/interfaces.new');
++    my @sources;
 +    while (my $entry = readdir($dh)) {
 +        next if $entry =~ /^\./;
 +        die "Unsupported file name in $dir.\n" if $entry !~ /\A([a-zA-Z0-9._-]+)\z/;
@@ -334,6 +395,142 @@ index 0000000..cabe2d0
 +        push @sources, "network/interfaces.d/$entry";
 +    }
 +    closedir($dh);
++    return @sources;
++}
++
++sub ethernet_config {
++    my ($self, $name, $desired) = @_;
++    die "Invalid Ethernet interface.\n" if $name !~ /\A([a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14})\z/;
++    $name = $1;
++    die "Resolve pending network changes first.\n"
++        if defined($self->contents('network/interfaces.new'));
++    for my $source ($self->interface_fragments()) {
++        my $text = $self->contents($source);
++        die "Conflicting configuration for $name in $source.\n"
++            if $text =~ /^[ \t]*(?:iface|auto|allow-\S+)[ \t]+(?:\S+[ \t]+)*\Q$name\E(?:\s|$)/m
++            || $text =~ /^[ \t]*source/m;
++    }
++
++    my $file = 'network/interfaces';
++    my $original = $self->contents($file);
++    die "Missing $file.\n" if !defined($original);
++    my @lines = split(/\n/, $original, -1);
++    my ($current, $position, $auto, $port) = parse_ethernet($name, \@lines);
++    return $current if !$desired;
++
++    check_ethernet($desired);
++    my @insert;
++    for my $key (qw(cidr gateway cidr6 gateway6)) {
++        my $value = $desired->{$key};
++        my $index = $position->{$key};
++        if (!defined($value)) {
++            $lines[$index] = undef if defined($index);
++        } elsif (defined($index)) {
++            $lines[$index] =~ s/\S+\s*$/$value/ if $current->{$key} ne $value;
++        } else {
++            my $option = $key =~ /^cidr/ ? 'address' : 'gateway';
++            push @insert, "\t$option $value";
++        }
++    }
++    if ($current->{autostart} != $desired->{autostart}) {
++        if (defined($auto)) {
++            $lines[$auto] = undef;
++        } else {
++            $lines[$port] = "auto $name\n$lines[$port]";
++        }
++    }
++    my $family = $desired->{cidr} ? 'inet' : $desired->{cidr6} ? 'inet6' : 'inet';
++    my $method = $desired->{cidr} || $desired->{cidr6} ? 'static' : 'manual';
++    if (!!$current->{cidr} != !!$desired->{cidr} || !!$current->{cidr6} != !!$desired->{cidr6}) {
++        $lines[$port] =~ s/inet6?\s+(?:static|manual)\s*$/$family $method/;
++    }
++    splice(@lines, $port + 1, 0, @insert);
++    my $next = join("\n", grep { defined($_) } @lines);
++    return if $next eq $original;
++    $self->install($file, $next);
++    eval { $self->{activate}->($name); };
++    if (my $error = $@) {
++        eval {
++            $self->install($file, $original);
++            $self->{activate}->($name);
++        };
++        $error .= "Rollback failed for $name: $@" if $@;
++        die $error;
++    }
++    return;
++}
++
++sub parse_ethernet {
++    my ($name, $lines) = @_;
++    my ($port, $auto, $inside, $method);
++    my %setting;
++    my %position;
++    for my $i (0 .. $#$lines) {
++        my $line = $lines->[$i];
++        next if $line =~ /^\s*(?:#|$)/;
++        if ($line =~ /^\s*source/) {
++            die "Unsupported network include.\n"
++                if $line !~ m{^\s*source\s+/etc/network/interfaces\.d/\*\s*$};
++        }
++        if ($line =~ /^\s*(?:auto|allow-\S+)\s+(?:\S+\s+)*\Q$name\E(?:\s|$)/) {
++            die "Expected a separate auto line for $name.\n"
++                if defined($auto) || $line !~ /^\s*auto\s+\Q$name\E\s*$/;
++            $auto = $i;
++        }
++        $inside = 0 if $line =~ /^\s*(?:iface|auto|allow-\S+|source)\s/;
++        if ($line =~ /^\s*iface\s+\Q$name\E(?:\s|$)/) {
++            die "Expected one static or manual Ethernet stanza for $name.\n"
++                if defined($port) || $line !~ /^\s*iface\s+\Q$name\E\s+inet6?\s+(static|manual)\s*$/;
++            $method = $1;
++            $port = $i;
++            $inside = 1;
++            next;
++        }
++        next if !$inside;
++        next if $line =~ /^\s*(?:accept-ra|autoconf)\s+[012]\s*$/;
++        next if $line =~ /^\s*mtu\s+\d+\s*$/;
++        my ($option, $value) = $line =~ /^\s*(address|gateway)\s+(\S+)\s*$/;
++        die "Unsupported Ethernet option for $name.\n" if !defined($option);
++        my $key = $option eq 'address' ? 'cidr' : 'gateway';
++        $key .= '6' if $value =~ /:/;
++        die "Duplicate $key for $name.\n" if exists($position{$key});
++        $position{$key} = $i;
++        $setting{$key} = $value;
++    }
++    die "Missing Ethernet configuration for $name.\n" if !defined($port);
++    die "Expected static addresses or a manual port without addresses.\n"
++        if ($method eq 'static') != !!($setting{cidr} || $setting{cidr6});
++    $setting{autostart} = defined($auto) ? 1 : 0;
++    check_ethernet(\%setting);
++    return (\%setting, \%position, $auto, $port);
++}
++
++sub check_ethernet {
++    my ($settings) = @_;
++    for my $key (qw(cidr cidr6)) {
++        my $gateway = $key eq 'cidr' ? 'gateway' : 'gateway6';
++        my $family = $key eq 'cidr' ? AF_INET : AF_INET6;
++        if (defined($settings->{$gateway})) {
++            die "Invalid $gateway for $key.\n"
++                if !defined($settings->{$key}) || $settings->{$gateway} !~ /\A[a-fA-F0-9:.]+\z/
++                || !defined(inet_pton($family, $settings->{$gateway}));
++        }
++        next if !defined($settings->{$key});
++        my ($address, $prefix) = $settings->{$key} =~ m{\A([a-fA-F0-9:.]+)/([0-9]{1,3})\z};
++        die "Invalid $key for static Ethernet.\n"
++            if !defined($address) || $prefix > ($key eq 'cidr' ? 32 : 128)
++            || !defined(inet_pton($family, $address));
++    }
++    die "Invalid autostart flag.\n" if $settings->{autostart} !~ /\A[01]\z/;
++}
++
++sub check_bridge {
++    my ($self, $node, $name, $port) = @_;
++    die "Invalid bridge port.\n" if $port !~ /\A$ifname\z/ || $name eq $port;
++    my $main = $self->contents('network/interfaces');
++    die "Include /etc/network/interfaces.d/* in /etc/network/interfaces.\n"
++        if !defined($main) || $main !~ m{^\s*source\s+/etc/network/interfaces\.d/\*\s*$}m;
++    my @sources = ('network/interfaces', 'network/interfaces.new', $self->interface_fragments());
 +    for my $source (@sources) {
 +        next if $source eq bridge_file($node);
 +        my $text = $self->contents($source);
@@ -471,6 +668,7 @@ index 0000000..cabe2d0
 +
 +sub read {
 +    my ($self, $kind, $node, $name) = @_;
++    return $self->ethernet_config($name) if $kind eq 'ethernet';
 +    if ($kind eq 'bridge') {
 +        die "Invalid bridge name.\n" if $name !~ /\A$ifname\z/;
 +        return $self->read_bridge($node, $name);
@@ -482,6 +680,7 @@ index 0000000..cabe2d0
 +
 +sub stage {
 +    my ($self, $kind, $node, $name, $fields) = @_;
++    return $self->ethernet_config($name, $fields) if $kind eq 'ethernet';
 +    my $current = $self->read($kind, $node, $name);
 +    if ($kind eq 'bridge' && (!$current || $fields->{port} ne $current->{port})) {
 +        $self->check_bridge($node, $name, $fields->{port});

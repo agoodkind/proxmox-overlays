@@ -39,6 +39,10 @@ Every privilege below belongs to the `root` privilege group. Custom roles can li
 | `Sys.KernelModules.Modify` | `/nodes/<node>` | Set the node's persistent kernel module list and load its allowlisted modules |
 | `Sys.HostNetwork.Audit` | `/nodes/<node>` | Read saved host network settings with `GET` |
 | `Sys.HostNetwork.Modify` | `/nodes/<node>` | Save host network settings with `PUT` |
+| `Sys.Ethernet.Audit` | `/nodes/<node>/network/<name>` | Read one physical Ethernet port |
+| `Sys.Ethernet.Modify` | `/nodes/<node>/network/<name>` | Configure one physical Ethernet port |
+| `Sys.DNS.Audit` | `/nodes/<node>` | Read the node’s DNS settings |
+| `Sys.DNS.Modify` | `/nodes/<node>` | Update the node’s DNS settings |
 | `Sys.SRIOV.Audit` | `/nodes/<node>` | Read the desired configuration and current VF PCI addresses, MACs, drivers, and Linux names with `GET /nodes/<node>/sriov/<ifname>` |
 | `Sys.SRIOV.Modify` | `/nodes/<node>` | Apply and save an SR-IOV declaration with `PUT` or disable the managed VFs and remove the declaration with `DELETE` on the same path |
 | `Sys.HostArtifacts.Audit` | `/nodes/<node>` | Read the installed record and the live file state of a host artifact target on the node |
@@ -56,6 +60,7 @@ Every privilege below belongs to the `root` privilege group. Custom roles can li
 | `/acme/plugins/<id>` | One ACME plugin |
 | `/hostnic` | Every host interface |
 | `/hostnic/<ifname>` | One host interface |
+| `/nodes/<node>/network/<name>` | One Ethernet port on one node |
 
 An account name or plugin id starts with a letter and continues with one or more letters, digits, `_`, or `-`. The access control module rejects every other path under `/acme`.
 
@@ -211,19 +216,28 @@ At boot, `systemd-modules-load.service` reads `/etc/modules-load.d` before `pve-
 
 Each host network endpoint uses the base path `/nodes/{node}/host-network`. A `GET` request returns the saved settings or `null` if the node lacks a configuration for that endpoint.
 
-A `PUT` request must include every field for the selected endpoint. The node saves the settings without restarting services.
+A `PUT` request replaces the settings for the selected endpoint. The node stages bridge, DHCP and masquerade changes. Ethernet changes take effect immediately.
 
 | Endpoint | Required fields | When changes take effect |
 | --- | --- | --- |
+| `ethernet/{name}` | `autostart` | The node runs `ifup` on the selected port when its settings change. |
 | `bridges/{name}` | `port`, `autostart`, `dhcp4`, `slaac`, `stp`, `forward_delay` | The node reloads its network configuration. |
 | `dhcp` | `wait`, `use_dns` | The node starts the DHCP client. |
 | `masquerade` | `interface`, `table_name`, `ipv4_cidr`, `ipv6_cidr`, `conntrack_zone` | The firewall service loads the new rules. |
+
+### Ethernet ports
+
+Grant Ethernet privileges at the port path. For example, `/nodes/host-a/network/eno1` selects only port `eno1` on `host-a`. The node checks DNS permissions separately.
+
+Import a standalone physical port with one static or manual configuration block. Set `cidr` for IPv4 and `cidr6` for IPv6. Each optional gateway requires an address in the same family. Use `gateway` for IPv4 and `gateway6` for IPv6. Omitting both addresses selects manual mode. Omitting an existing address or gateway removes it.
+
+Resolve pending Proxmox network edits before updating a port. The overlay preserves router advertisements, automatic IPv6 configuration and the MTU. If activation fails, it restores the previous file and attempts to reactivate the port.
 
 ### Uplink bridge
 
 The overlay manages one bridge that connects the node to the external network. It saves the bridge definition in a separate file.
 
-Both the active and pending network configurations must include [source /etc/network/interfaces.d/*](../patches/pve-manager-50-host-network.patch#L325). The API rejects duplicate bridge definitions, including pending Proxmox changes.
+Both the active and pending network configurations must include [source /etc/network/interfaces.d/*](../patches/pve-manager-50-host-network.patch). The API rejects duplicate bridge definitions, including pending Proxmox changes.
 
 ### DHCP policy
 
