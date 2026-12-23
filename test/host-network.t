@@ -127,4 +127,71 @@ like($@, qr/network address/, 'rejects prefixes with host bits');
 write_text('nftables.conf', $rules . "table inet unrelated {}\n");
 eval { $network->stage('masquerade', $node, undef, $nat); };
 like($@, qr/Unsupported rules/, 'refuses to overwrite unrelated firewall rules');
+
+unlink("$etc/network/interfaces.new", "$etc/$uplink") == 2
+    or die "Cannot remove bridge fixtures: $!\n";
+my $static =
+    "auto nic1\niface nic1 inet static\n"
+    . "\taddress 192.0.2.10/24\n\tgateway 192.0.2.1\n"
+    . "\taddress 2001:db8::10/64\n\taccept-ra 2\n\tautoconf 1\n"
+    . "\niface nic2 inet manual\n\tmtu 1500\nsource /etc/network/interfaces.d/*\n";
+my $interfaces = 'network/interfaces';
+write_text($interfaces, $static);
+my @activated;
+my $port = PVE::HostNetwork->new(
+    $etc,
+    undef,
+    sub {
+        push @activated, $_[0];
+        die "port activation failed\n" if @activated == 2;
+    },
+);
+my $saved = {
+    cidr => '192.0.2.10/24',
+    cidr6 => '2001:db8::10/64',
+    gateway => '192.0.2.1',
+    autostart => 1,
+};
+is_deeply($port->read('ethernet', $node, 'nic1'), $saved, 'imports both addresses together');
+$port->stage('ethernet', $node, 'nic1', $saved);
+is_deeply(\@activated, [], 'import does not reload the port');
+my $changed = { %$saved, cidr6 => '2001:db8::11/64', autostart => 0 };
+$port->stage('ethernet', $node, 'nic1', $changed);
+my $updated = $static;
+$updated =~ s/^auto nic1\n//;
+$updated =~ s/::10/::11/;
+is($port->contents($interfaces), $updated, 'preserves router settings and other ports');
+is_deeply(\@activated, ['nic1'], 'activates only the requested port');
+eval { $port->stage('ethernet', $node, 'nic1', $saved); };
+like($@, qr/activation failed/, 'reports failed activation');
+is($port->contents($interfaces), $updated, 'restores the previous addresses');
+is_deeply(\@activated, [qw(nic1 nic1 nic1)], 'reactivates the previous settings');
+
+eval { $port->stage('ethernet', $node, 'nic3', $saved); };
+like($@, qr/Missing Ethernet/, 'rejects an unconfigured port');
+my $manual = { autostart => 0 };
+is_deeply($port->read('ethernet', $node, 'nic2'), $manual, 'imports an unnumbered port');
+for my $settings (
+    { cidr => '192.0.2.12/24', autostart => 1 },
+    { cidr6 => '2001:db8::12/64', gateway6 => '2001:db8::1', autostart => 1 }, $manual,
+) {
+    $port->stage('ethernet', $node, 'nic2', $settings);
+    is_deeply($port->read('ethernet', $node, 'nic2'), $settings, 'sets only requested addresses');
+    is_deeply($port->read('ethernet', $node, 'nic1'), $changed, 'leaves the other port alone');
+}
+is($port->contents($interfaces), $updated, 'preserves the MTU when removing addresses');
+eval { $port->stage('ethernet', $node, 'nic2', { %$manual, gateway => '192.0.2.1' }); };
+like($@, qr/Invalid gateway/, 'a gateway requires an address of the same family');
+for my $invalid (
+    { cidr => '192.0.2.1/33' },
+    { cidr6 => '192.0.2.1/24' },
+    { gateway => "192.0.2.1\nup false" },
+) {
+    eval { $port->stage('ethernet', $node, 'nic1', { %$saved, %$invalid }); };
+    like($@, qr/Invalid/, 'rejects malformed Ethernet values before writing');
+}
+write_text('network/interfaces.new', $static);
+eval { $port->stage('ethernet', $node, 'nic1', $saved); };
+like($@, qr/pending network/, 'leaves pending Proxmox changes alone');
+is($port->contents($interfaces), $updated, 'rejected changes preserve the original file');
 done_testing();

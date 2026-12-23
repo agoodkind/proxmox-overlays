@@ -1,6 +1,6 @@
 PERLTIDY ?= perltidy
 PERLTIDY_PROFILE := .perltidyrc
-PERL_SCRIPTS := pve-overlay image/test-sriov-overlay.pl image/test-sriov-restore.pl test/patch-series.t test/host-network.t test/upgrade-guard.t test/capture-mail.pl
+PERL_SCRIPTS := pve-overlay image/test-ethernet-acl.pl image/test-sriov-overlay.pl image/test-sriov-restore.pl test/patch-series.t test/host-network.t test/upgrade-guard.t test/capture-mail.pl
 
 .PHONY: tidy tidy-check test
 
