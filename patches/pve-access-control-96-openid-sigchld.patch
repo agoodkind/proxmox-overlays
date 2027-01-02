@@ -1,0 +1,65 @@
+diff --git a/src/PVE/API2/OpenId.pm b/src/PVE/API2/OpenId.pm
+--- a/src/PVE/API2/OpenId.pm
++++ b/src/PVE/API2/OpenId.pm
+@@ -3,6 +3,7 @@
+ use strict;
+ use warnings;
+ 
++use POSIX qw(SIGCHLD SIG_BLOCK SIG_SETMASK);
+ use PVE::Tools qw(extract_param);
+ use PVE::RS::OpenId;
+ 
+@@ -20,6 +21,23 @@
+ use base qw(PVE::RESTHandler);
+ 
+ my $openid_state_path = "/var/lib/pve-manager";
++
++# Block SIGCHLD around synchronous Rust ureq calls so concurrent worker child exits
++# defer delivery instead of interrupting sockets with EINTR.
++my $without_sigchld = sub {
++    my ($code) = @_;
++
++    my $block = POSIX::SigSet->new(SIGCHLD);
++    my $old = POSIX::SigSet->new();
++    POSIX::sigprocmask(SIG_BLOCK, $block, $old);
++
++    my $result = eval { $code->() };
++    my $err = $@;
++
++    POSIX::sigprocmask(SIG_SETMASK, $old);
++    die $err if $err;
++    return $result;
++};
+ 
+ my $lookup_openid_auth = sub {
+     my ($realm, $redirect_url) = @_;
+@@ -50,7 +68,9 @@
+         $openid_config->{audiences} = [PVE::Tools::split_list($audiences)];
+     }
+ 
+-    my $openid = PVE::RS::OpenId->discover($openid_config, $redirect_url);
++    my $openid = $without_sigchld->(sub {
++        return PVE::RS::OpenId->discover($openid_config, $redirect_url);
++    });
+     return ($config, $openid);
+ };
+ 
+@@ -178,11 +198,13 @@
+ 
+             my ($config, $openid) = $lookup_openid_auth->($realm, $redirect_url);
+ 
+-            my $info = $openid->verify_authorization_code(
+-                $param->{code},
+-                $private_auth_state,
+-                $config->{'query-userinfo'} // 1,
+-            );
++            my $info = $without_sigchld->(sub {
++                return $openid->verify_authorization_code(
++                    $param->{code},
++                    $private_auth_state,
++                    $config->{'query-userinfo'} // 1,
++                );
++            });
+             my $subject = $info->{'sub'};
+ 
+             my $unique_name;
